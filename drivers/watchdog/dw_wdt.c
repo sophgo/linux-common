@@ -24,8 +24,10 @@
 #include <linux/moduleparam.h>
 #include <linux/interrupt.h>
 #include <linux/of.h>
+#include <linux/of_device.h>
 #include <linux/pm.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/reset.h>
 #include <linux/watchdog.h>
 #include <linux/debugfs.h>
@@ -84,6 +86,8 @@ struct dw_wdt_timeout {
 	unsigned int msec;
 };
 
+struct dw_wdt_reset_gate;
+
 struct dw_wdt {
 	void __iomem		*regs;
 	struct clk		*clk;
@@ -92,7 +96,13 @@ struct dw_wdt {
 	enum dw_wdt_rmod	rmod;
 	struct dw_wdt_timeout	timeouts[DW_WDT_NUM_TOPS];
 	struct watchdog_device	wdd;
+	struct notifier_block	reboot_nb;
 	struct reset_control	*rst;
+#ifdef CONFIG_ARCH_CV84X6
+	const struct dw_wdt_reset_gate	*gate;
+	void __iomem		*gate_rtc_en;
+	void __iomem		*gate_top;
+#endif
 	/* Save/restore */
 	u32			control;
 	u32			timeout;
@@ -103,6 +113,56 @@ struct dw_wdt {
 };
 
 #define to_dw_wdt(wdd)	container_of(wdd, struct dw_wdt, wdd)
+
+#ifdef CONFIG_ARCH_CV84X6
+struct dw_wdt_reset_gate {
+	u32 rtc_unlock_phys, rtc_unlock_key;
+	u32 rtc_enable_phys, rtc_enable_val;
+	u32 top_phys, top_mask;
+};
+
+static const struct dw_wdt_reset_gate cv84x6_reset_gate = {
+	.rtc_unlock_phys = 0x05025004, .rtc_unlock_key = 0xAB18,
+	.rtc_enable_phys = 0x050260E0, .rtc_enable_val  = 0x3,
+	.top_phys        = 0x28100008, .top_mask        = BIT(2),
+};
+
+static void dw_wdt_map_reset_gates(struct device *dev, struct dw_wdt *dw_wdt,
+				   const struct dw_wdt_reset_gate *g)
+{
+	if (!g)
+		return;
+	dw_wdt->gate = g;
+	dw_wdt->gate_rtc_en = devm_ioremap(dev, g->rtc_enable_phys, 4);
+	dw_wdt->gate_top   = devm_ioremap(dev, g->top_phys, 4);
+	if (!dw_wdt->gate_rtc_en || !dw_wdt->gate_top)
+		dev_warn(dev, "reset-gate ioremap failed, WDT reset may not fire\n");
+}
+
+static void dw_wdt_set_reset_gates(struct dw_wdt *dw_wdt, bool enable)
+{
+	const struct dw_wdt_reset_gate *g = dw_wdt->gate;
+	void __iomem *unl;
+	u32 v;
+
+	if (!g || !dw_wdt->gate_rtc_en || !dw_wdt->gate_top)
+		return;
+
+	if (enable) {
+		unl = ioremap(g->rtc_unlock_phys, 4);
+		if (unl) {
+			writel(g->rtc_unlock_key, unl);
+			iounmap(unl);
+		}
+		writel(g->rtc_enable_val, dw_wdt->gate_rtc_en);
+		v = readl(dw_wdt->gate_top);
+		writel(v | g->top_mask, dw_wdt->gate_top);
+	} else {
+		v = readl(dw_wdt->gate_top);
+		writel(v & ~g->top_mask, dw_wdt->gate_top);
+	}
+}
+#endif
 
 static inline int dw_wdt_is_enabled(struct dw_wdt *dw_wdt)
 {
@@ -349,6 +409,37 @@ static void dw_wdt_arm_system_reset(struct dw_wdt *dw_wdt)
 	writel(val, dw_wdt->regs + WDOG_CONTROL_REG_OFFSET);
 }
 
+static int dw_wdt_reboot(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct dw_wdt *dw_wdt = container_of(nb, struct dw_wdt, reboot_nb);
+	unsigned int timeout;
+
+	if (action != SYS_RESTART)
+		return NOTIFY_DONE;
+
+	if (!dw_wdt_is_enabled(dw_wdt)) {
+		timeout = dw_wdt->wdd.timeout;
+		if (!timeout)
+			timeout = DW_WDT_DEFAULT_SECONDS;
+		clear_bit(WDOG_ACTIVE, &dw_wdt->wdd.status);
+		dw_wdt_set_timeout(&dw_wdt->wdd, timeout);
+		writel(WDOG_COUNTER_RESTART_KICK_VALUE,
+		       dw_wdt->regs + WDOG_COUNTER_RESTART_REG_OFFSET);
+		dw_wdt_arm_system_reset(dw_wdt);
+	} else {
+		writel(WDOG_COUNTER_RESTART_KICK_VALUE,
+		       dw_wdt->regs + WDOG_COUNTER_RESTART_REG_OFFSET);
+	}
+#ifdef CONFIG_ARCH_CV84X6
+	dw_wdt_set_reset_gates(dw_wdt, true);
+#endif
+	pr_emerg("dw_wdt: re-armed for reboot cr=%x cnt=%x\n",
+		 readl(dw_wdt->regs + WDOG_CONTROL_REG_OFFSET),
+		 readl(dw_wdt->regs + WDOG_CURRENT_COUNT_REG_OFFSET));
+
+	return NOTIFY_DONE;
+}
+
 static int dw_wdt_start(struct watchdog_device *wdd)
 {
 	struct dw_wdt *dw_wdt = to_dw_wdt(wdd);
@@ -356,6 +447,9 @@ static int dw_wdt_start(struct watchdog_device *wdd)
 	dw_wdt_set_timeout(wdd, wdd->timeout);
 	dw_wdt_ping(&dw_wdt->wdd);
 	dw_wdt_arm_system_reset(dw_wdt);
+#ifdef CONFIG_ARCH_CV84X6
+	dw_wdt_set_reset_gates(dw_wdt, true);
+#endif
 
 	return 0;
 }
@@ -367,15 +461,14 @@ static unsigned int dw_wdt_status(struct watchdog_device *wdd)
 
 static int dw_wdt_stop(struct watchdog_device *wdd)
 {
+#ifdef CONFIG_ARCH_CV84X6
 	struct dw_wdt *dw_wdt = to_dw_wdt(wdd);
 
-	if (!dw_wdt->rst) {
-		set_bit(WDOG_HW_RUNNING, &wdd->status);
-		return 0;
-	}
-
-	reset_control_assert(dw_wdt->rst);
-	reset_control_deassert(dw_wdt->rst);
+	/* disabling the TOP gate emulates stopping */
+	dw_wdt_set_reset_gates(dw_wdt, false);
+#else
+	(void)wdd;
+#endif
 
 	return 0;
 }
@@ -661,6 +754,10 @@ static int dw_wdt_drv_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+#ifdef CONFIG_ARCH_CV84X6
+	dw_wdt_map_reset_gates(dev, dw_wdt, of_device_get_match_data(dev));
+#endif
+
 	dw_wdt->rate = clk_get_rate(dw_wdt->clk);
 	if (dw_wdt->rate == 0) {
 		ret = -EINVAL;
@@ -740,6 +837,10 @@ static int dw_wdt_drv_probe(struct platform_device *pdev)
 	if (dw_wdt_is_enabled(dw_wdt)) {
 		wdd->timeout = dw_wdt_get_timeout(dw_wdt);
 		set_bit(WDOG_HW_RUNNING, &wdd->status);
+#ifdef CONFIG_ARCH_CV84X6
+		dw_wdt_ping(&dw_wdt->wdd);
+		dw_wdt_set_reset_gates(dw_wdt, true);
+#endif
 	} else {
 		wdd->timeout = DW_WDT_DEFAULT_SECONDS;
 		watchdog_init_timeout(wdd, 0, dev);
@@ -752,6 +853,14 @@ static int dw_wdt_drv_probe(struct platform_device *pdev)
 	ret = watchdog_register_device(wdd);
 	if (ret)
 		goto out_disable_pclk;
+
+	dw_wdt->reboot_nb.notifier_call = dw_wdt_reboot;
+	dw_wdt->reboot_nb.priority = INT_MIN;
+	ret = register_reboot_notifier(&dw_wdt->reboot_nb);
+	if (ret) {
+		watchdog_unregister_device(wdd);
+		goto out_disable_pclk;
+	}
 
 	dw_wdt_dbgfs_init(dw_wdt);
 
@@ -771,6 +880,7 @@ static void dw_wdt_drv_remove(struct platform_device *pdev)
 
 	dw_wdt_dbgfs_clear(dw_wdt);
 
+	unregister_reboot_notifier(&dw_wdt->reboot_nb);
 	watchdog_unregister_device(&dw_wdt->wdd);
 	reset_control_assert(dw_wdt->rst);
 	clk_disable_unprepare(dw_wdt->pclk);
@@ -781,6 +891,9 @@ static void dw_wdt_drv_remove(struct platform_device *pdev)
 
 #ifdef CONFIG_OF
 static const struct of_device_id dw_wdt_of_match[] = {
+#ifdef CONFIG_ARCH_CV84X6
+	{ .compatible = "cvitek,cv84x6-wdt", .data = &cv84x6_reset_gate },
+#endif
 	{ .compatible = "snps,dw-wdt", },
 	{ /* sentinel */ }
 };
